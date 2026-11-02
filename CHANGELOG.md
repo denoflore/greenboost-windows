@@ -4,6 +4,25 @@ All notable changes to the GreenBoost Windows port.
 
 ## [Unreleased]
 
+### Issue revisions, November 2, 2026
+
+- Retry failed CreateProcessA/W child injection once without GreenBoost,
+  preserving the original command line and launch flags. Log the failure and
+  the uninjected launch. Named CUDA attributes replace the queried numbers.
+- Gate registered host pointer recovery on every visible CUDA device's
+  capability, and check mapped host memory support before registration.
+  Applied to the Windows legacy path and both Linux registration paths.
+- Let the Linux runtime initialise its context before querying memory, with
+  a thread local guard that prevents adding the allowance twice. The path
+  without libcudart owns and releases its primary-context reference.
+  Thanks to @vaskes for reporting both bugs in #15.
+- Add a VS 2026 CI matrix entry, a Detours vcpkg manifest and local dependency
+  discovery. Mark the old agent build briefs as superseded.
+- Add source for first-call memory-query and legacy registration checks.
+  Runtime checks and the new CI matrix have not been run for this revision.
+  See [the revision record](windows-port/ISSUE_REVISIONS.md) for build evidence,
+  commands and the capacity/upstream decisions that remain open.
+
 ### 2.5.0 experimental, October 31, 2026
 
 - Prefer native VRAM for synchronous allocations; attempt managed memory after
@@ -47,7 +66,8 @@ All notable changes to the GreenBoost Windows port.
 - Driver Verifier hardening pass
 - Multi-GPU device selection support
 - Sync with upstream `gitlab.com/IsolatedOctopi/greenboost` (renamed from `nvidia_greenboost`, new features added — see issue #9)
-- Ship test-signed pre-compiled binaries via GitHub Releases (issue #9)
+- Portable binaries shipped as 2.4.0 beta 3 without a kernel driver. A signed
+  driver package is outside the current portable release path (issue #9).
 
 ---
 

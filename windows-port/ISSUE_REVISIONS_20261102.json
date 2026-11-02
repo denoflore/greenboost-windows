@@ -1,0 +1,72 @@
+{
+  "recorded_utc": "2026-11-02T14:45:02.9287430Z",
+  "base_commit": "73ce580fa63b1c6bcfa43760a8ea861101f62a81",
+  "source": "Issue revision changes committed with this receipt",
+  "scope": "compilation and source inspection only",
+  "runtime_tests_executed": false,
+  "reason": "Owner requested no tests; no inference, benchmarks, CUDA probes or CI execution in this revision.",
+  "windows": {
+    "command": ".\\windows-port\\build.ps1 -DetoursRoot ..\\greenboost-windows\\.validation\\detours -StaticRuntime -Package",
+    "exit": 0,
+    "visual_studio": "2022 Build Tools",
+    "compiler": "MSVC 19.44.35228.0",
+    "cmake": "4.3.3",
+    "detours": "4.0.1",
+    "outputs": [
+      "greenboost.exe",
+      "greenboost-info.exe",
+      "greenboost_cuda.dll",
+      "test_child.exe",
+      "test_meminfo_first.exe",
+      "test_hostreg.exe",
+      "GreenBoost-Windows-2.5.0-experimental-x64.zip"
+    ],
+    "log": ".validation/issue-revisions-20261102/windows-build.log",
+    "warnings": [
+      "Existing WIN32_LEAN_AND_MEAN macro redefinition"
+    ]
+  },
+  "linux": {
+    "environment": "Ubuntu 24.04 under WSL",
+    "compiler": "GCC 13.3.0",
+    "exit": 0,
+    "command": "gcc -shared -fPIC -O2 -Wall -Wextra -o .validation/issue-revisions-20261102/libgreenboost_cuda.so greenboost_cuda_shim.c -ldl -lpthread -Wl,--version-script=greenboost_cuda.map",
+    "test_source_compile_exit": 0,
+    "test_source": "windows-port/tests/test_meminfo_first.c",
+    "log": ".validation/issue-revisions-20261102/linux-build.log",
+    "warnings": [
+      "Existing unused prefetch_worker arg",
+      "Existing unused gb_import_as_cuda_ptr helper"
+    ]
+  },
+  "source_inspection": [
+    "CUDA attribute values read from installed CUDA 13.3 cuda.h",
+    "Detours 4.0.1 creatwth.cpp failure branch terminates child and closes handles",
+    "PowerShell build.ps1 parsed with no errors"
+  ],
+  "ci": {
+    "manifest_image": "20261021.278.1",
+    "runners": [
+      "windows-2022 / VS 2022",
+      "windows-2025-vs2026 / VS 2026"
+    ],
+    "manifest_url": "https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-VS2026-Readme.md",
+    "state": "not run",
+    "manifest_version": "18.11.12315.225"
+  },
+  "pending": [
+    "child-wow64",
+    "child-nested",
+    "repeat existing A/W child cases",
+    "meminfo-first on Windows and Linux",
+    "legacy registered-host-memory path and error recovery",
+    "Linux no-libcudart context path",
+    "VS 2026 CI job",
+    "clean VM vcpkg build"
+  ],
+  "reserved_decisions": [
+    "capacity allowance policy",
+    "Linux reference or tracked upstream"
+  ],
+  "behavioural_claim": "No new runtime fix or performance claim is established by this receipt."
+}

@@ -9,6 +9,12 @@ while reusing a bounded pool of physical VRAM. The model's own router chooses
 which experts run. GreenBoost loads their original bytes before the existing
 llama.cpp CUDA kernels use them. Model calculations stay on the GPU.
 
+**Native Windows throughout:** the launcher and library are Windows C/C++
+binaries built with MSVC. File reads use Win32 APIs, and NVIDIA's Windows CUDA
+driver runs the GPU kernels. Building and running the Windows product requires
+no WSL, Linux installation or Linux service. Host integration runs in user
+mode; the separately retained KMDF driver is legacy and optional.
+
 **The latest offloading changes are source only and have not been run or
 benchmarked.** They add CUDA hot-expert tracking, upcoming file reads and
 optional greedy speculative decoding. No throughput improvement is claimed.
@@ -146,6 +152,7 @@ there is no transparent GPU fault handler or direct SSD-to-GPU transfer.
 
 ## Documentation and credits
 
+- [November 2 issue revisions, build evidence and pending checks](windows-port/ISSUE_REVISIONS.md)
 - [Complete MoE configuration and offloading guide](windows-port/integrations/llama/README.md)
 - [Portable launcher](windows-port/README.md) and [building it](windows-port/BUILDING.md)
 - [Implementation notes and evidence boundaries](docs/greenboost-revisions/STREAMING.md)

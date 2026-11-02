@@ -5,6 +5,12 @@ memory allocation calls. This version uses GPU memory (VRAM) first and can
 retry eligible large allocations through NVIDIA managed memory when VRAM is
 exhausted. The driver controls where managed memory lives.
 
+The launcher, shim and optional MoE backend are native Windows C/C++ and CUDA.
+They use Win32 APIs and NVIDIA's Windows driver. WSL and Linux are not build
+or runtime dependencies. The portable integration runs in user mode; CUDA
+kernels execute on the GPU. The legacy KMDF kernel-mode driver is optional
+and unqualified.
+
 This is the **portable allocation shim** guide. For loading MoE experts from
 RAM and a GGUF file into a bounded VRAM pool, use the separate
 [MoE backend guide](integrations/llama/README.md). Its new cache, prefetch and
@@ -74,6 +80,18 @@ For another x64 CUDA application:
 The launcher creates a fresh process, propagates injection through x64
 CreateProcessA/W children, waits and returns the application's exit code.
 It does not modify an already running background server.
+
+Current source retries a failed child injection once through ordinary
+CreateProcess with the original arguments. That child runs without GreenBoost.
+`GREENBOOST_DEBUG=1` prints `child launched uninjected`; injection failures
+always print their Windows error. Injection supports x64 children. No 32 bit
+DLL is shipped, and CreateProcessAsUser, CreateProcessWithToken and
+CreateProcessWithLogon are not hooked. The new failure-recovery cases have
+been compiled but not run; see [issue revision status](ISSUE_REVISIONS.md).
+
+For LM Studio, pass the actual executable path to `greenboost.exe`, for example
+`greenboost.exe 'D:\Apps\LM Studio\LM Studio.exe'`. This bypasses the legacy
+installer's path detection. LM Studio integration remains unverified.
 
 ## Allocation policy
 

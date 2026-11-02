@@ -12,6 +12,8 @@ add_executable(test_child test_child.c)
 add_executable(test_capacity test_capacity.c)
 add_executable(test_free_error test_free_error.c)
 add_executable(test_early_alloc test_early_alloc.c)
+add_executable(test_meminfo_first test_meminfo_first.c)
+add_executable(test_hostreg test_hostreg.c)
 
 if(GB_BUILD_STORAGE)
     set_source_files_properties(test_residency.c PROPERTIES LANGUAGE CXX)

@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include "../shim/greenboost_cuda_shim_win.h"
 typedef int (__stdcall *init_fn)(unsigned);
 typedef int (__stdcall *integer_fn)(int *);
 typedef int (__stdcall *name_fn)(char *, int, int);
@@ -30,9 +31,13 @@ int main(void)
         char label[128], bus[32]; size_t bytes;
         int major=0,minor=0,managed=-1,concurrent=-1,pageable=-1,vmm=-1,compression=-1;
         if (name(label,sizeof(label),i) || pci(bus,sizeof(bus),i) || memory(&bytes,i) ||
-            attribute(&major,75,i) || attribute(&minor,76,i)) return 2;
-        attribute(&managed,83,i); attribute(&concurrent,89,i);
-        attribute(&pageable,88,i); attribute(&vmm,102,i); attribute(&compression,107,i);
+            attribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,i) ||
+            attribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,i)) return 2;
+        attribute(&managed,CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY,i);
+        attribute(&concurrent,CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,i);
+        attribute(&pageable,CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,i);
+        attribute(&vmm,CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,i);
+        attribute(&compression,CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED,i);
         printf("CUDA%d: %s; PCI=%s; SM=%d.%d; physical=%zu MiB\n",i,label,bus,major,minor,bytes>>20);
         printf("  managed=%d concurrent_managed=%d pageable_access=%d virtual_memory=%d hardware_compression=%d\n",
                managed,concurrent,pageable,vmm,compression);

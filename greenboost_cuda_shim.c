@@ -45,6 +45,7 @@ typedef int                CUresult;
 typedef int                cudaError_t;
 typedef unsigned int       CUmemAttach_flags;
 typedef int                CUdevice;
+typedef struct CUctx_st    *CUcontext;
 typedef struct CUstream_st *CUstream;
 typedef CUstream            cudaStream_t;
 
@@ -53,6 +54,9 @@ typedef CUstream            cudaStream_t;
 #define CUDA_ERROR_OUT_OF_MEMORY    2
 #define CU_MEM_ATTACH_GLOBAL        0x1u
 #define CU_MEM_ATTACH_HOST          0x2u
+/* Values from the installed CUDA 13.3 cuda.h; no SDK build dependency. */
+#define CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY 19
+#define CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM 91
 
 /* cudaExternalMemory types (runtime API, no SDK needed) */
 typedef void *cudaExternalMemory_t;
@@ -280,6 +284,19 @@ static pfn_cuMemHostRegister               real_cuMemHostRegister;
 static pfn_cuMemHostGetDevicePointer       real_cuMemHostGetDevicePointer;
 static pfn_cuMemPrefetchAsync              real_cuMemPrefetchAsync;
 static pfn_cudaMemPrefetchAsync            real_cudaMemPrefetchAsync;
+static CUresult (*real_cuInit)(unsigned int);
+static CUresult (*real_cuDeviceGetCount)(int *);
+static CUresult (*real_cuDeviceGet)(CUdevice *, int);
+static CUresult (*real_cuDeviceGetAttribute)(int *, int, CUdevice);
+static CUresult (*real_cuCtxGetDevice)(CUdevice *);
+static CUresult (*real_cuCtxGetCurrent)(CUcontext *);
+static CUresult (*real_cuCtxSetCurrent)(CUcontext);
+static CUresult (*real_cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
+static CUresult (*real_cuDevicePrimaryCtxRelease)(CUdevice);
+static CUresult (*real_cuMemHostUnregister)(void *);
+static __thread int gb_in_cudaMemGetInfo;
+static pthread_mutex_t gb_primary_lock = PTHREAD_MUTEX_INITIALIZER;
+static CUcontext gb_retained_primary;
 
 static size_t vram_headroom_bytes   = 2048ULL * 1024 * 1024; /* 2 GB */
 static size_t gb_virtual_vram_bytes = 51ULL * 1024 * 1024 * 1024; /* DDR4 pool — reported to CUDA */
@@ -294,6 +311,97 @@ static pthread_mutex_t gb_dev_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Moved the macro definition up so it can be used anywhere */
 #define gb_log(fmt, ...) \
     do { if (gb_debug) fprintf(stderr, "[GreenBoost] " fmt "\n", ##__VA_ARGS__); } while (0)
+
+static pthread_once_t gb_host_pointer_once = PTHREAD_ONCE_INIT;
+static int gb_host_pointer_allowed;
+static int gb_host_pointer_mismatch;
+
+static void gb_query_host_pointer_gate(void)
+{
+    int count = 0, allowed, i;
+    CUdevice device;
+    if (!real_cuDeviceGetCount || !real_cuDeviceGet || !real_cuDeviceGetAttribute ||
+        real_cuDeviceGetCount(&count) != CUDA_SUCCESS || count <= 0)
+        return;
+    for (i = 0; i < count; ++i) {
+        allowed = 0;
+        if (real_cuDeviceGet(&device, i) != CUDA_SUCCESS ||
+            real_cuDeviceGetAttribute(&allowed,
+                CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                device) != CUDA_SUCCESS || !allowed)
+            return;
+    }
+    gb_host_pointer_allowed = 1;
+}
+
+static CUresult gb_check_host_mapping(void)
+{
+    CUdevice device;
+    CUresult ret;
+    int can_map = 0;
+    if (!real_cuCtxGetDevice || !real_cuDeviceGetAttribute ||
+        !real_cuMemHostRegister || !real_cuMemHostGetDevicePointer ||
+        !real_cuMemHostUnregister)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    ret = real_cuCtxGetDevice(&device);
+    if (ret != CUDA_SUCCESS) return ret;
+    ret = real_cuDeviceGetAttribute(&can_map, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, device);
+    if (ret != CUDA_SUCCESS) return ret;
+    if (!can_map) {
+        fprintf(stderr, "[GreenBoost] device %d cannot map host memory\n", device);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    return CUDA_SUCCESS;
+}
+
+/* Called only after successful registration. An unknown/false gate keeps
+ * the CUDA error; UVA alone is not permission to use a host pointer. */
+static CUresult gb_registered_device_pointer(CUdeviceptr *dptr, void *mapped_ptr)
+{
+    CUresult ret;
+    pthread_once(&gb_host_pointer_once, gb_query_host_pointer_gate);
+    ret = real_cuMemHostGetDevicePointer(dptr, mapped_ptr, 0);
+    if (ret != CUDA_SUCCESS && gb_host_pointer_allowed) {
+        fprintf(stderr, "[GreenBoost] host pointer used for registered memory "
+                "(attribute gate true, driver returned %d)\n", ret);
+        *dptr = (CUdeviceptr)(uintptr_t)mapped_ptr;
+        return CUDA_SUCCESS;
+    }
+    if (ret == CUDA_SUCCESS && gb_host_pointer_allowed &&
+        *dptr != (CUdeviceptr)(uintptr_t)mapped_ptr &&
+        !__atomic_exchange_n(&gb_host_pointer_mismatch, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[GreenBoost] registered host pointer differs from device pointer despite attribute gate\n");
+    return ret;
+}
+
+/* Only the no-libcudart path needs to own a primary-context reference.
+ * Each calling thread needs a current context; preserve an existing one. */
+static CUresult gb_ensure_meminfo_context(void)
+{
+    CUcontext context = NULL;
+    CUresult ret;
+    int retained_now = 0;
+    if (!real_cuInit || !real_cuCtxGetCurrent || !real_cuCtxSetCurrent ||
+        !real_cuDevicePrimaryCtxRetain || !real_cuDevicePrimaryCtxRelease)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    ret = real_cuInit(0);
+    if (ret != CUDA_SUCCESS) return ret;
+    ret = real_cuCtxGetCurrent(&context);
+    if (ret != CUDA_SUCCESS || context) return ret;
+    pthread_mutex_lock(&gb_primary_lock);
+    context = gb_retained_primary;
+    if (!context) {
+        ret = real_cuDevicePrimaryCtxRetain(&context, 0);
+        retained_now = (ret == CUDA_SUCCESS);
+    }
+    if (ret == CUDA_SUCCESS) {
+        ret = real_cuCtxSetCurrent(context);
+        if (ret == CUDA_SUCCESS) gb_retained_primary = context;
+        else if (retained_now) real_cuDevicePrimaryCtxRelease(0);
+    }
+    pthread_mutex_unlock(&gb_primary_lock);
+    return ret;
+}
 
 /* ------------------------------------------------------------------ */
 /*  GreenBoost /dev/greenboost helper                                  */
@@ -323,8 +431,8 @@ static CUresult gb_import_as_cuda_ptr(CUdeviceptr *dptr, size_t bytesize,
     int fd;
     CUresult ret;
 
-    if (!real_cuMemHostRegister || !real_cuMemHostGetDevicePointer)
-        return CUDA_ERROR_NOT_SUPPORTED;
+    ret = gb_check_host_mapping();
+    if (ret != CUDA_SUCCESS) return ret;
 
     fd = gb_open_device();
     if (fd < 0)
@@ -359,12 +467,11 @@ static CUresult gb_import_as_cuda_ptr(CUdeviceptr *dptr, size_t bytesize,
     }
 
     /* Get the device pointer for the registered memory */
-    ret = real_cuMemHostGetDevicePointer(dptr, mapped_ptr, 0);
+    ret = gb_registered_device_pointer(dptr, mapped_ptr);
     if (ret != CUDA_SUCCESS) {
         fprintf(stderr, "[GreenBoost] cuMemHostGetDevicePointer FAILED ret=%d\n", ret);
         /* CUDA unregister takes no size, just the pointer */
-        void (*cuMemHostUnregister)(void*) = dlsym(RTLD_NEXT, "cuMemHostUnregister");
-        if (cuMemHostUnregister) cuMemHostUnregister(mapped_ptr);
+        real_cuMemHostUnregister(mapped_ptr);
         munmap(mapped_ptr, bytesize);
         close(req.fd);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -447,6 +554,18 @@ static void gb_shim_init(void)
         real_cuDeviceTotalMem_v2 = (pfn_cuDeviceTotalMem_v2) dlsym(libcuda, "cuDeviceTotalMem");
     real_cuMemHostRegister = (pfn_cuMemHostRegister) dlsym(libcuda, "cuMemHostRegister");
     real_cuMemHostGetDevicePointer = (pfn_cuMemHostGetDevicePointer) dlsym(libcuda, "cuMemHostGetDevicePointer");
+    real_cuMemHostUnregister = (CUresult (*)(void *)) dlsym(libcuda, "cuMemHostUnregister");
+    real_cuInit = (CUresult (*)(unsigned int)) dlsym(libcuda, "cuInit");
+    real_cuDeviceGetCount = (CUresult (*)(int *)) dlsym(libcuda, "cuDeviceGetCount");
+    real_cuDeviceGet = (CUresult (*)(CUdevice *, int)) dlsym(libcuda, "cuDeviceGet");
+    real_cuDeviceGetAttribute = (CUresult (*)(int *, int, CUdevice)) dlsym(libcuda, "cuDeviceGetAttribute");
+    real_cuCtxGetDevice = (CUresult (*)(CUdevice *)) dlsym(libcuda, "cuCtxGetDevice");
+    real_cuCtxGetCurrent = (CUresult (*)(CUcontext *)) dlsym(libcuda, "cuCtxGetCurrent");
+    real_cuCtxSetCurrent = (CUresult (*)(CUcontext)) dlsym(libcuda, "cuCtxSetCurrent");
+    real_cuDevicePrimaryCtxRetain = (CUresult (*)(CUcontext *, CUdevice)) dlsym(libcuda, "cuDevicePrimaryCtxRetain");
+    real_cuDevicePrimaryCtxRelease = (CUresult (*)(CUdevice)) dlsym(libcuda, "cuDevicePrimaryCtxRelease_v2");
+    if (!real_cuDevicePrimaryCtxRelease)
+        real_cuDevicePrimaryCtxRelease = (CUresult (*)(CUdevice)) dlsym(libcuda, "cuDevicePrimaryCtxRelease");
     real_cuMemPrefetchAsync = (pfn_cuMemPrefetchAsync) dlsym(libcuda, "cuMemPrefetchAsync");
 
     /* NVML — loaded separately; Ollama uses this for GPU memory discovery */
@@ -524,6 +643,12 @@ static void gb_shim_init(void)
 __attribute__((destructor))
 static void gb_shim_fini(void)
 {
+    if (gb_retained_primary && real_cuDevicePrimaryCtxRelease) {
+        CUresult ret = real_cuDevicePrimaryCtxRelease(0);
+        if (ret != CUDA_SUCCESS)
+            fprintf(stderr, "[GreenBoost] primary context release failed: %d\n", ret);
+        gb_retained_primary = NULL;
+    }
     if (gb_dev_fd >= 0) {
         close(gb_dev_fd);
         gb_dev_fd = -1;
@@ -563,6 +688,8 @@ static CUresult gb_overflow_alloc(CUdeviceptr *dptr, size_t bytesize)
 
     /* ---- Path 1: DMA-BUF (primary path now) -------------------------- */
     if (gb_use_dmabuf && real_cuMemHostRegister) {
+        ret = gb_check_host_mapping();
+        if (ret != CUDA_SUCCESS) return ret;
         /* Allocate anonymous memory using mmap, then ask greenboost.ko to pin it */
         mapped_ptr = mmap(NULL, bytesize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped_ptr == MAP_FAILED) {
@@ -596,11 +723,10 @@ static CUresult gb_overflow_alloc(CUdeviceptr *dptr, size_t bytesize)
                 }
 
                 /* Get the device pointer for the registered memory */
-                ret = real_cuMemHostGetDevicePointer(dptr, mapped_ptr, 0);
+                ret = gb_registered_device_pointer(dptr, mapped_ptr);
                 if (ret != CUDA_SUCCESS) {
                     fprintf(stderr, "[GreenBoost] cuMemHostGetDevicePointer FAILED ret=%d\n", ret);
-                    void (*cuMemHostUnregister)(void*) = dlsym(RTLD_NEXT, "cuMemHostUnregister");
-                    if (cuMemHostUnregister) cuMemHostUnregister(mapped_ptr);
+                    real_cuMemHostUnregister(mapped_ptr);
                     munmap(mapped_ptr, bytesize);
                     close(dmabuf_fd);
                     return CUDA_ERROR_OUT_OF_MEMORY;
@@ -896,6 +1022,9 @@ CUresult cuMemGetInfo_v2(size_t *free_out, size_t *total_out)
     if (!initialized || !real_cuMemGetInfo)
         return CUDA_ERROR_NOT_SUPPORTED;
 
+    if (gb_in_cudaMemGetInfo)
+        return real_cuMemGetInfo(free_out, total_out);
+
     ret = real_cuMemGetInfo(&real_free, &real_total);
     if (ret != CUDA_SUCCESS)
         return ret;
@@ -917,13 +1046,25 @@ cudaError_t cudaMemGetInfo(size_t *free_out, size_t *total_out)
 {
     size_t real_free = 0, real_total = 0;
     CUresult ret;
+    pfn_cudaMemGetInfo runtime_query = real_cudaMemGetInfo;
 
     if (!initialized || !real_cuMemGetInfo)
         return (cudaError_t)CUDA_ERROR_NOT_SUPPORTED;
 
-    /* Call real driver function directly — avoids double-inflation if libcudart
-     * internally calls cuMemGetInfo_v2 (which we also override). */
-    ret = real_cuMemGetInfo(&real_free, &real_total);
+    /* A runtime loaded after our constructor can still perform its own lazy
+     * initialisation. RTLD_NEXT bypasses our dlsym interposer. */
+    if (!runtime_query)
+        runtime_query = (pfn_cudaMemGetInfo)dlsym(RTLD_NEXT, "cudaMemGetInfo");
+    if (runtime_query) {
+        int previous = gb_in_cudaMemGetInfo;
+        gb_in_cudaMemGetInfo = 1;
+        ret = runtime_query(&real_free, &real_total);
+        gb_in_cudaMemGetInfo = previous;
+    } else {
+        ret = gb_ensure_meminfo_context();
+        if (ret == CUDA_SUCCESS)
+            ret = real_cuMemGetInfo(&real_free, &real_total);
+    }
     if (ret != CUDA_SUCCESS)
         return (cudaError_t)ret;
 

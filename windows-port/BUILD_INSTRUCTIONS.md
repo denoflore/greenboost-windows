@@ -1,3 +1,5 @@
+> Historical agent brief, retained for provenance. [BUILDING.md](BUILDING.md) supersedes these instructions. The portable launcher and shim are the supported build path. The driver, WDK and devcon workflow below is legacy and unqualified.
+
 # BUILD NOW — GreenBoost Windows Port
 
 ## EXECUTION PATTERN

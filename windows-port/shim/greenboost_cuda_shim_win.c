@@ -65,12 +65,14 @@ static size_t gb_reserve_bytes;
 static int gb_managed_first;
 static int gb_legacy_driver;
 static CUresult (*real_cuDeviceGetAttribute)(int *, int, CUdevice);
+static CUresult (*real_cuDeviceGetCount)(int *);
+static CUresult (*real_cuDeviceGet)(CUdevice *, int);
 
 static size_t gb_extra_for_device(CUdevice device)
 {
     int managed = 0;
     if (!real_cuMemAllocManaged_drv || !real_cuDeviceGetAttribute ||
-        real_cuDeviceGetAttribute(&managed, 83, device) != CUDA_SUCCESS || !managed)
+        real_cuDeviceGetAttribute(&managed, CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY, device) != CUDA_SUCCESS || !managed)
         return 0;
     return gb_extra_bytes;
 }
@@ -88,16 +90,33 @@ static BOOL WINAPI hooked_CreateProcessA(LPCSTR app, LPSTR command,
 {
     BOOL ok;
     DWORD error;
+    char *attempt;
     if (gb_creating_child)
         return real_CreateProcessA(app, command, process_attr, thread_attr,
             inherit, flags, environment, directory, startup, process);
     gb_creating_child = 1;
-    ok = DetourCreateProcessWithDllExA(app, command, process_attr, thread_attr,
-        inherit, flags, environment, directory, startup, process,
-        gb_dll_path, real_CreateProcessA);
-    error = GetLastError();
+    /* CreateProcess may modify its command buffer. Keep the caller's original
+     * available for the uninjected retry. Detours 4.0.1 terminates and closes
+     * the suspended process on injection failure (creatwth.cpp). */
+    attempt = command ? _strdup(command) : NULL;
+    if (command && !attempt) {
+        ok = FALSE;
+        error = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        ok = DetourCreateProcessWithDllExA(app, attempt, process_attr, thread_attr,
+            inherit, flags, environment, directory, startup, process,
+            gb_dll_path, real_CreateProcessA);
+        error = GetLastError();
+    }
+    free(attempt);
+    if (!ok) {
+        gb_log_err("child injection failed: Windows %lu", error);
+        ok = real_CreateProcessA(app, command, process_attr, thread_attr,
+            inherit, flags, environment, directory, startup, process);
+        error = GetLastError();
+        if (ok) gb_log("child launched uninjected (CreateProcessA)");
+    }
     gb_creating_child = 0;
-    if (!ok) gb_log_err("child injection failed: Windows %lu", error);
     SetLastError(error);
     return ok;
 }
@@ -109,16 +128,30 @@ static BOOL WINAPI hooked_CreateProcessW(LPCWSTR app, LPWSTR command,
 {
     BOOL ok;
     DWORD error;
+    wchar_t *attempt;
     if (gb_creating_child)
         return real_CreateProcessW(app, command, process_attr, thread_attr,
             inherit, flags, environment, directory, startup, process);
     gb_creating_child = 1;
-    ok = DetourCreateProcessWithDllExW(app, command, process_attr, thread_attr,
-        inherit, flags, environment, directory, startup, process,
-        gb_dll_path, real_CreateProcessW);
-    error = GetLastError();
+    attempt = command ? _wcsdup(command) : NULL;
+    if (command && !attempt) {
+        ok = FALSE;
+        error = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        ok = DetourCreateProcessWithDllExW(app, attempt, process_attr, thread_attr,
+            inherit, flags, environment, directory, startup, process,
+            gb_dll_path, real_CreateProcessW);
+        error = GetLastError();
+    }
+    free(attempt);
+    if (!ok) {
+        gb_log_err("child injection failed: Windows %lu", error);
+        ok = real_CreateProcessW(app, command, process_attr, thread_attr,
+            inherit, flags, environment, directory, startup, process);
+        error = GetLastError();
+        if (ok) gb_log("child launched uninjected (CreateProcessW)");
+    }
     gb_creating_child = 0;
-    if (!ok) gb_log_err("child injection failed: Windows %lu", error);
     SetLastError(error);
     return ok;
 }
@@ -447,6 +480,30 @@ static void gb_free_driver_buf(int buf_id)
                     &bytesReturned, NULL);
 }
 
+static INIT_ONCE gb_host_pointer_once = INIT_ONCE_STATIC_INIT;
+static int gb_host_pointer_allowed;
+static volatile LONG gb_host_pointer_mismatch;
+
+static BOOL CALLBACK gb_query_host_pointer_gate(PINIT_ONCE once, PVOID arg, PVOID *context)
+{
+    int count = 0, i, allowed;
+    CUdevice device;
+    (void)once; (void)arg; (void)context;
+    if (!real_cuDeviceGetCount || !real_cuDeviceGet || !real_cuDeviceGetAttribute ||
+        real_cuDeviceGetCount(&count) != CUDA_SUCCESS || count <= 0)
+        return TRUE; /* Unknown capability must never permit substitution. */
+    for (i = 0; i < count; ++i) {
+        allowed = 0;
+        if (real_cuDeviceGet(&device, i) != CUDA_SUCCESS ||
+            real_cuDeviceGetAttribute(&allowed,
+                CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                device) != CUDA_SUCCESS || !allowed)
+            return TRUE;
+    }
+    gb_host_pointer_allowed = 1;
+    return TRUE;
+}
+
 /*
  * Allocate memory from the GreenBoost driver and register it with CUDA.
  *
@@ -470,6 +527,21 @@ static CUresult gb_alloc_from_driver(void **devPtr, size_t size)
     PVOID mappedPtr;
     CUresult ret;
     CUdeviceptr dptr;
+
+    CUdevice device;
+    int can_map = 0;
+    if (!real_cuCtxGetDevice || !real_cuDeviceGetAttribute ||
+        !real_cuMemHostRegister || !real_cuMemHostUnregister ||
+        !real_cuMemHostGetDevicePointer)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    ret = real_cuCtxGetDevice(&device);
+    if (ret != CUDA_SUCCESS) return ret;
+    ret = real_cuDeviceGetAttribute(&can_map, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, device);
+    if (ret != CUDA_SUCCESS) return ret;
+    if (!can_map) {
+        gb_log_err("device %d cannot map host memory", device);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
 
     hDev = gb_open_device();
     if (hDev == INVALID_HANDLE_VALUE)
@@ -519,7 +591,17 @@ static CUresult gb_alloc_from_driver(void **devPtr, size_t size)
     }
 
     /* Get the device-visible pointer */
+    InitOnceExecuteOnce(&gb_host_pointer_once, gb_query_host_pointer_gate, NULL, NULL);
     ret = real_cuMemHostGetDevicePointer(&dptr, mappedPtr, 0);
+    if (ret != CUDA_SUCCESS && gb_host_pointer_allowed) {
+        gb_log_err("host pointer used for registered memory (attribute gate true, driver returned %d)", ret);
+        dptr = (CUdeviceptr)(uintptr_t)mappedPtr;
+        ret = CUDA_SUCCESS;
+    } else if (ret == CUDA_SUCCESS && gb_host_pointer_allowed &&
+               dptr != (CUdeviceptr)(uintptr_t)mappedPtr &&
+               InterlockedCompareExchange(&gb_host_pointer_mismatch, 1, 0) == 0) {
+        gb_log_err("registered host pointer differs from device pointer despite attribute gate");
+    }
     if (ret != CUDA_SUCCESS) {
         gb_log_err("cuMemHostGetDevicePointer failed: %d", ret);
         real_cuMemHostUnregister(mappedPtr);
@@ -528,6 +610,8 @@ static CUresult gb_alloc_from_driver(void **devPtr, size_t size)
     }
 
     *devPtr = (void *)(uintptr_t)dptr;
+    gb_log("registered memory host=%p device=%p gate=%d equal=%d",
+           mappedPtr, *devPtr, gb_host_pointer_allowed, mappedPtr == *devPtr);
 
     /* Track in hash table for cleanup on cudaFree */
     if (!ht_insert(dptr, (size_t)resp.size, 0, resp.buf_id, mappedPtr)) {
@@ -618,7 +702,7 @@ static CUresult gb_alloc_uvm(void **devPtr, size_t size)
      * Uses NULL stream (default): subsequent CUDA work on this stream
      * will wait for prefetch to complete. Correct for weight loading. */
     if (real_cuDeviceGetAttribute)
-        real_cuDeviceGetAttribute(&concurrent, 89, device);
+        real_cuDeviceGetAttribute(&concurrent, CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS, device);
     if (concurrent && real_cuMemPrefetchAsync) {
         CUresult pfRet = real_cuMemPrefetchAsync(dptr, size,
                                                   device, NULL);
@@ -882,6 +966,10 @@ static void gb_resolve_symbols(void)
     /* Resolve driver API functions */
     real_cuDeviceGetAttribute = (CUresult (*)(int *, int, CUdevice))
         GetProcAddress(hCudaDrv, "cuDeviceGetAttribute");
+    real_cuDeviceGetCount = (CUresult (*)(int *))
+        GetProcAddress(hCudaDrv, "cuDeviceGetCount");
+    real_cuDeviceGet = (CUresult (*)(CUdevice *, int))
+        GetProcAddress(hCudaDrv, "cuDeviceGet");
     real_cuMemAlloc_v2 = (pfn_cuMemAlloc_v2)
         GetProcAddress(hCudaDrv, "cuMemAlloc_v2");
     real_cuGetProcAddress = (pfn_cuGetProcAddress)

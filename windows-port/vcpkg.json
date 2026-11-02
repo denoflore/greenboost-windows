@@ -1,0 +1,5 @@
+{
+  "name": "greenboost-windows",
+  "version-string": "2.5.0-experimental",
+  "dependencies": ["detours"]
+}

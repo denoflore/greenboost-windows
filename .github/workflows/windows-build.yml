@@ -10,7 +10,20 @@ permissions:
   contents: read
 jobs:
   portable:
-    runs-on: windows-2022
+    name: ${{ matrix.runner }} / ${{ matrix.vs }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            vs: Visual Studio 2022
+            vs-range: '[17.0,18.0)'
+            generator: Visual Studio 17 2022
+          - runner: windows-2025-vs2026
+            vs: Visual Studio 2026
+            vs-range: '[18.0,19.0)'
+            generator: Visual Studio 18 2026
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -21,14 +34,22 @@ jobs:
           git clone --depth 1 --branch v4.0.1 https://github.com/microsoft/Detours.git "$env:RUNNER_TEMP\detours"
           if ($LASTEXITCODE) { throw 'Detours checkout failed' }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsArgs = @('-latest','-products','*','-version','${{ matrix.vs-range }}','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64')
+          $vs = & $vswhere @vsArgs -property installationPath
+          $version = & $vswhere @vsArgs -property installationVersion
+          if (!$vs -or !$version) { throw 'Requested Visual Studio version is unavailable' }
+          "${{ matrix.runner }}: $vs, version $version" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "VS_INSTALL_PATH=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
           $env:DETOURS_TARGET_PROCESSOR = 'X64'
           & $env:ComSpec /d /s /c "call `"$vcvars`" >nul && cd /d `"$env:RUNNER_TEMP\detours\src`" && nmake /nologo"
           if ($LASTEXITCODE) { throw 'Detours compilation failed' }
       - name: Build and package from repository root
         shell: pwsh
-        run: ./windows-port/build.ps1 -DetoursRoot "$env:RUNNER_TEMP\detours" -StaticRuntime -Package
+        run: |
+          # Use this VS installation's CMake, including its VS 2026 generator.
+          $env:PATH = "$env:VS_INSTALL_PATH\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$env:PATH"
+          ./windows-port/build.ps1 -Generator '${{ matrix.generator }}' -DetoursRoot "$env:RUNNER_TEMP\detours" -StaticRuntime -Package
       - name: Check packaged launcher without a GPU
         shell: pwsh
         run: |
