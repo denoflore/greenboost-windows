@@ -5,6 +5,11 @@ memory allocation calls. This version uses GPU memory (VRAM) first and can
 retry eligible large allocations through NVIDIA managed memory when VRAM is
 exhausted. The driver controls where managed memory lives.
 
+This is the **portable allocation shim** guide. For loading MoE experts from
+RAM and a GGUF file into a bounded VRAM pool, use the separate
+[MoE backend guide](integrations/llama/README.md). Its new cache, prefetch and
+greedy speculation features are source only, compiled but not runtime tested.
+
 **This guide describes 2.5.0 experimental, built from main.** The latest
 published download is still 2.4.0 beta 3. It uses the previous allocation
 policy and lacks the new cache controls, GPU inspection tool and file library.

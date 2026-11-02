@@ -1,278 +1,232 @@
-# Configure model offloading with GreenBoost
+# Configure MoE offloading
 
-GreenBoost can keep a supported MoE model's expert weights in its GGUF file
-and bring the required sections through system RAM into a limited amount of
-GPU memory. MoE models divide part of their work among specialist sections
-called experts. Only the selected experts are needed for each operation.
+This experimental backend keeps routed expert weights in a GGUF file, caches
+file pages in pinned system RAM and maps selected pages into a fixed VRAM pool.
+The model's CUDA router remains responsible for expert selection. Calculations
+and greedy sampling use CUDA; unsupported CPU computation fails explicitly.
 
-**You choose this mode when launching the model. There is no automatic switch
-from the ordinary launcher when GPU memory runs out.** Use normal loading
-when the complete workload fits. Expert paging is an experimental option for
-reducing the memory occupied by expert weights, with additional transfer costs.
-Useful speed on models larger than the card has not been established.
+**The November 2 changes have been compiled, but have not been run or
+benchmarked.** Hot-expert retention, prefetch and speculative decoding are new
+source functionality. The older measurements below cover demand paging only.
+The beta 3 download does not include this backend.
 
-This guide covers the source on `main`. The published 2.4.0 beta 3 ZIP does
-not contain this backend. Build it separately using the instructions below.
+## Choose when to offload
 
-## Choose the loading mode
+Use ordinary loading when the model and context fit on your card. Choose this
+backend before launch when a supported quantised MoE model needs a bounded
+expert working set. The ordinary launcher does not switch modes automatically.
+This adapter does not page dense weights or connect to an existing Ollama,
+LM Studio or server installation.
 
-| Your situation | What to use |
-| --- | --- |
-| The model and your chosen context fit in GPU memory | Use the [ordinary model launcher](../../../README.md#run-your-first-model). Keep expert paging off. |
-| A supported quantised MoE model needs less memory for its experts | Build this backend and launch with `run_moe.ps1`, setting an expert VRAM pool and RAM cache. |
-| A dense model needs more memory | This adapter does not page dense weights. Reduce the context or use a smaller model or quantisation. |
-| You use Ollama, LM Studio or an existing inference server | This adapter is not integrated with those applications. Injecting `greenboost_cuda.dll` does not enable it. |
+`ExpertVramMiB` is actual VRAM reserved for expert pages. `ExpertRamMiB` is
+pinned RAM used to cache those pages. The portable allocation shim's `ExtraMiB`
+allowance is a separate mechanism and does not configure this backend.
+`greenboost.exe`, Detours and the legacy kernel driver are unnecessary here.
 
-The expert pool is separate from the portable shim's extra capacity allowance.
-`-ExtraMiB` and `GREENBOOST_EXTRA_MB` change reported capacity for the ordinary
-shim. They do not configure expert paging. This mode uses `-ExpertVramMiB`
-and `-ExpertRamMiB` and launches the compiled backend directly.
+## Build
 
-## Requirements
-
-- Windows x64 and an NVIDIA CUDA GPU with driver support for CUDA virtual
-  memory management. Model inference in this revision was exercised on an
-  RTX 3060; see [evidence](#evidence) for the exact limits.
-- Visual Studio C++ Build Tools with the C++ workload and Windows SDK,
-  CMake and Ninja available on `PATH`, and a CUDA Toolkit that supports your
-  GPU and installed compiler. The November 1 build used MSVC 19.44 and CUDA 13.3.
-- A normal quantised MoE GGUF in one file on a local drive. Keep that file
-  available and unchanged for the entire run. The scripts do not download a
-  model. The recorded model is Granite 3.1 1B A400M Q4_K_M.
-- Enough GPU memory for the expert pool **plus** ordinary model weights,
-  attention memory (the KV cache), temporary calculation buffers and CUDA.
-  System RAM must accommodate the pinned cache and the rest of the application.
-
-This separate build does not require Microsoft Detours, `greenboost.exe`,
-`greenboost_cuda.dll` or the legacy GreenBoost kernel driver. It needs its own
-compiled CUDA libraries, which the build helper places beside the executable.
-
-## 1. Get the source and build the backend
-
-For a new checkout:
-
-```powershell
-git clone https://github.com/denoflore/greenboost-windows.git
-Set-Location .\greenboost-windows
-```
-
-If you already have the source, open PowerShell in the repository root.
-The following example builds for an RTX 3000 GPU. Replace the Toolkit path
-with your installed version and choose the architecture for your card:
+Install Visual Studio C++ Build Tools and Windows SDK, CMake, Ninja and a CUDA
+Toolkit supported by your GPU and compiler. Keep CMake and Ninja on `PATH`.
+Download or update this repository, then open PowerShell at its root.
 
 ```powershell
 .\windows-port\tools\build_moe.ps1 `
+    -Directory 'D:\builds\greenboost-moe-current' `
     -CudaRoot 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3' `
     -Architectures 86
 ```
 
-| GeForce family | `-Architectures` value |
+| GPU family | Architecture |
 | --- | --- |
 | RTX 2000 | `75` |
 | RTX 3000 | `86` |
 | RTX 4000 | `89` |
 | RTX 5000 | `120` |
 
-These are build targets, not a hardware qualification list. The installed
-Toolkit must support each requested target. Only SM86 model execution is
-covered by the new receipts. To include several targets, quote the list:
-`-Architectures '75;86;89;120'`. Omitting the option requests that full list.
+These are compilation targets. RTX 2000 execution remains unverified.
+The Toolkit must support the selected target. Use `-Architectures '75;86;89;120'`
+for all four; that is the default. `-Jobs 4` reduces compiler concurrency from
+the default eight. `-SourceDirectory 'D:\src\llama.cpp-b12019'` copies an
+unmodified b12019 source tree instead of downloading it.
 
-The helper downloads official llama.cpp **b12019**, applies the adapter and
-builds a separate backend. It preserves upstream licence notices. On success,
-it prints the directory containing `llama-completion.exe`, `llama-bench.exe`
-and their DLLs. Keep the directory together.
+The helper applies exact source changes to official llama.cpp b12019 and builds
+`llama-completion.exe`, `llama-bench.exe` and `llama-speculative-simple.exe`.
+It copies CUDA runtime DLLs into `build\bin`. Keep that folder together.
+The build disables tests. Compiling a benchmark executable does not run it.
 
-Optional build settings:
+**Use a fresh `-Directory` when updating GreenBoost.** A previously prepared
+source directory is not patched again. Arbitrary llama.cpp revisions are not
+supported. Omitting `-Directory` uses
+`windows-port\tools\backends\greenboost-moe-b12019`.
 
-| Setting | Use |
-| --- | --- |
-| `-Directory 'D:\builds\greenboost-moe'` | Put the downloaded source and compiled backend in a different directory. Its backend will be `D:\builds\greenboost-moe\build\bin`. |
-| `-SourceDirectory 'D:\src\llama.cpp-b12019'` | Copy an existing, unmodified b12019 source directory instead of downloading it. |
-| `-Jobs 4` | Use fewer compiler processes if the default eight use too much RAM. |
-
-When updating the adapter, use a fresh `-Directory` and point the launcher
-at its new `build\bin` folder. Reusing a prepared source directory does not
-reapply an updated patch. An arbitrary newer llama.cpp version is unsupported.
-
-## 2. Choose the GPU
-
-In a fresh PowerShell window at the repository root, set the backend path.
-Clear inherited device filters in this shell so the listing uses the same
-numbering as the launcher:
+## Choose the GPU and model
 
 ```powershell
-$backend = (Resolve-Path '.\windows-port\tools\backends\greenboost-moe-b12019\build\bin').Path
-$env:CUDA_VISIBLE_DEVICES = $null
-$env:CUDA_DEVICE_ORDER = $null
+$backend='D:\builds\greenboost-moe-current\build\bin'
 & "$backend\llama-completion.exe" --list-devices
 ```
 
-Use the number in that CUDA listing. `CUDA2` means `-Gpu 2` when launching.
-`nvidia-smi` can number cards differently. The launcher exposes only your
-chosen card, so the running model will call it `CUDA0` internally.
+Use the CUDA device number printed there, with no pre-existing
+`CUDA_VISIBLE_DEVICES` filter in that shell. NVIDIA tools can number cards
+differently. `run_moe.ps1 -Gpu 0` exposes the selected physical CUDA device
+as CUDA0 inside the process and restores the original environment afterwards.
 
-## 3. Set the memory budgets and launch
+Supply your own **quantised MoE GGUF in one file**. Keep the file present and
+unchanged while the application runs. Its expert row width must satisfy the
+pinned backend's CUDA alignment requirements. Unsupported layouts fail with
+a diagnostic. A model name alone does not establish compatibility: the backend
+must support its architecture, quantisation and any speculative sidecar.
+Xolotl XQ/GSQ bundles and rank files are not accepted by this adapter.
 
-This is a configuration example, not a promise that every model fits these
-limits. It gives expert weights a 1 GiB GPU pool and a 4 GiB pinned RAM cache:
+## Set memory budgets and launch
+
+Illustrative starting settings for a 24 GiB card and 128 GiB RAM:
 
 ```powershell
-.\windows-port\tools\run_moe.ps1 `
-    -LlamaDirectory $backend `
-    -Model 'D:\models\your-moe-model.gguf' `
-    -Gpu 0 `
-    -ExpertVramMiB 1024 `
-    -ExpertRamMiB 4096 `
-    -Context 2048 `
-    -MicroBatch 8 `
-    -Tokens 128 `
-    -Prompt 'Explain how a telescope works.'
+$run=@{
+    LlamaDirectory=$backend
+    Model='D:\models\your-moe.gguf'
+    Gpu=0
+    ExpertVramMiB=12288
+    ExpertRamMiB=65536
+    HotExperts=8
+    PrefetchMiB=16
+    Context=4096
+    MicroBatch=8
+    Tokens=128
+    Prompt='Explain how a heat pump works.'
+}
+.\windows-port\tools\run_moe.ps1 @run
 ```
 
-Replace the model path and GPU number. The script runs one prompt and exits.
-It restores the environment settings it changed when it finishes. Each launch
-creates a new GPU pool and RAM cache; they do not persist between processes.
+This reserves a 12 GiB expert VRAM pool and up to 64 GiB pinned RAM cache.
+It is not a measured profile or a fit guarantee. Actual allocations are rounded
+to 2 MiB pages and capped by file size. Budgets are **per backing GGUF file**;
+an MoE draft in another file can require another pool and cache. Prefer a small
+dense draft if you use ordinary draft speculation.
 
-### How to choose the limits
+The VRAM budget must leave room for dense and shared weights, KV cache,
+temporary buffers, CUDA, display use and any draft model. The RAM budget must
+leave room for Windows, applications, file cache and staging. Pinned RAM cannot
+be paged out normally. Allocating nearly all system RAM can make the machine
+unresponsive. Choose an explicit budget that leaves sufficient headroom.
 
-All memory sizes below are **MiB**: 1,024 MiB is 1 GiB.
+A required expert span, including the union of experts selected across a
+microbatch, must fit in the VRAM pool after alignment. Larger microbatches can
+reuse uploads across more tokens but can also request more distinct experts.
+The logical batch limit is the configured context; `MicroBatch` bounds the
+physical CUDA batch. There is no automatic spill to CPU calculations.
 
-| Setting | Default | What it controls |
+| Setting | Default | Meaning |
 | --- | --- | --- |
-| `-ExpertVramMiB` | `1024` | Physical GPU memory reserved for paged expert weights. It does not cap the process's total VRAM. |
-| `-ExpertRamMiB` | `4096` | Pinned RAM cache for file data, meaning RAM Windows cannot page out while allocated. `0` disables the cache and uses two 2 MiB staging buffers. |
-| `-Context` | `2048` | Maximum context length. The KV cache and other context allocations still use GPU memory. |
-| `-MicroBatch` | `8` | Tokens processed together. Larger batches can require more experts at once and larger temporary buffers. The helper uses this for both batch settings. |
-| `-Tokens` | `128` | Maximum generated tokens for this completion. |
-| `-Gpu` | `0` | CUDA device number from the unfiltered listing above. |
-| `-Prompt` | An explanation of GPU memory and RAM | Text to send to the model. |
-| `-VerboseBackend` | Off | Additional loader and backend messages. |
+| `ExpertVramMiB` | 1024 | Fixed expert VRAM pool. Increase when other allocations have room. |
+| `ExpertRamMiB` | 4096 | Pinned file cache. `0` uses two 2 MiB staging buffers and disables prefetch. |
+| `HotExperts` | 8 | Up to this many experts per matrix receive soft eviction preference, chosen by CUDA recent-use history. `0` disables hints. |
+| `PrefetchMiB` | 16 | Maximum new speculative file reads per expert operation. `0` disables them. This is work within the RAM cache, not an additional allocation. |
+| `Context` | 2048 | Context capacity, including prompt and generated text. |
+| `MicroBatch` | 8 | Maximum physical batch. For speculation, use at least `DraftTokens + 1`. |
+| `Tokens` | 128 | Requested maximum output length. |
+| `Gpu` | 0 | CUDA ordinal before the launcher applies its visibility filter. |
+| `Speculation` | None | `None`, `Draft` or `Mtp`. Providing `DraftModel` selects `Draft` unless `Mtp` was selected. |
+| `DraftModel` | unset | Compatible ordinary draft GGUF, or a supported MTP sidecar with `Mtp`. |
+| `DraftTokens` | 4 | Maximum proposed tokens per verification pass. |
+| `VerboseBackend` | off | Additional upstream diagnostics. |
 
-`-Model` and `-LlamaDirectory` are required. Context and output must fit the
-model's supported context. `run_moe.ps1` has no `-ExtraMiB`, `-CacheType`,
-`-AllocationPolicy` or automatic fitting option.
+## What caching and prefetch actually do
 
-**Give the expert pool as much free VRAM as you can spare after the rest of
-the workload and other applications are accounted for.** A smaller pool
-forces more transfers. The 32 MiB pool used in the development receipt
-demonstrates bounded residency; it is not a recommended general setting.
+CUDA counts the actual routed expert IDs, maintains decaying frequency history
+and selects the most used experts for each matrix. File pages belonging to
+those experts receive an eviction preference. Demand can evict them when needed;
+no preference can exclude an expert selected by the router.
 
-For illustration, if 9 GiB is available and the rest of the model needs
-3 GiB, leaving 1 GiB spare would leave 5 GiB for the expert pool
-(`-ExpertVramMiB 5120`). Those figures are an example, not measured requirements
-for your model. The GGUF file size alone cannot tell you how much space the
-other weights, context and calculation buffers need.
+After submitting a matrix kernel, the host starts asynchronous Windows reads
+for subsequent gate/up/down projections in the same layer. It can also stage
+experts predicted from the following layer's previous CUDA history. Idle cache
+lanes accept those reads. A busy cache skips speculative reads instead of
+waiting for a free lane.
 
-The RAM cache can avoid repeated file reads. It still transfers missing
-pages into the GPU pool. It may duplicate bytes already in VRAM, and Windows
-can also retain its own file cache. Leave RAM for Windows, other applications
-and model loading. This mode does not apply the allocation shim's RAM reserve
-for you. Use `-ExpertRamMiB 0` when you want only staging memory for this path;
-other model and process memory still applies.
+Prefetch fills pinned RAM only. Actual demand still waits for required uploads
+and CUDA mapping permissions before launching the consuming kernel. A wrong
+prediction wastes read/cache capacity; it does not substitute weights or change
+routing. The implementation uses Windows file caching and RAM staging, rather
+than direct SSD-to-GPU I/O. Histories start empty each process.
 
-Both budgets are rounded down to whole 2 MiB chunks and capped at the file's
-rounded size. Use multiples of 2 MiB. A nonzero RAM budget smaller than one
-chunk behaves like cache disabled. The wrapper requires at least 2 MiB for
-the expert pool, and a model's actual minimum may be much larger.
-
-The unit of residency is a 2 MiB chunk. Requested spans are combined before
-eviction, so all chunks needed by an operation must fit the expert pool.
-If they do not fit, increase `-ExpertVramMiB` when there is room, or reduce
-`-MicroBatch`, down to `1` if needed. Reducing the batch cannot make an
-individual required expert operation fit an arbitrarily small pool.
-
-## 4. Recognise an active offload run
-
-When the backend binds paged expert weights, its startup log includes a line
-beginning `GreenBoost pid=` with `CUDA=`, `PCI=`, `expert_pool=` and
-`host_cache=`. The pool and cache values in this line are **bytes**. On a
-normal exit, `GreenBoost residency:` reports file bytes read, bytes uploaded,
-cache hits and evictions.
-
-`uploaded` can be much larger than the model file because pages may be loaded
-repeatedly. An eviction means the GPU pool reused space for another page.
-The startup line confirms that the paging backend was engaged; memory usage
-alone does not prove where calculations ran or establish a speed benefit.
-
-If that line is absent, do not assume paging is active. Check that the chosen
-backend was built with `build_moe.ps1`, the model contains supported routed
-experts, and you launched through `run_moe.ps1`. A dense model has no expert
-weights for this mechanism to page.
-
-## 5. Return to normal loading
-
-To use normal loading, choose the [ordinary backend and launcher](../../../README.md#run-your-first-model).
-`run_moe.ps1` restores its environment on exit, so it does not permanently
-enable expert paging for future shells or applications.
-
-You can also run the compiled backend directly with expert paging disabled.
-Use the `$backend` path from step 2, set the selected GPU number, and clear
-any paging settings you set manually:
+To disable both new cache hints while retaining demand paging:
 
 ```powershell
-$env:GREENBOOST_EXPERT_VRAM_MB = $null
-$env:GREENBOOST_EXPERT_RAM_MB = $null
-$env:GGML_CUDA_DISABLE_FUSION = $null
-$env:CUDA_DEVICE_ORDER = $null
-$env:CUDA_VISIBLE_DEVICES = '0'
-& "$backend\llama-completion.exe" `
-    -m 'D:\models\your-moe-model.gguf' `
-    -ngl 999 -dev CUDA0 -sm none -mg 0 -ot '.*=CUDA0' `
-    -fa on -t 1 -b 8 -ub 8 --no-host -fit off `
-    -c 2048 -n 128 -p 'Explain how a telescope works.' `
-    --backend-sampling --samplers temperature --temp 0 --no-conversation
+$run.HotExperts=0
+$run.PrefetchMiB=0
+.\windows-port\tools\run_moe.ps1 @run
 ```
 
-This requests normal GPU loading and requires the workload to fit. The
-compiled experimental backend still has CUDA graphs disabled at build time.
-Use the ordinary backend for its usual optimisation settings. Passing
-`-ExpertVramMiB 0` to `run_moe.ps1` is invalid; that script always enables paging.
+## Optional speculative decoding
 
-## Troubleshooting
+Speculation proposes a short sequence with a draft model, then asks the target
+to verify that sequence in one batch. GreenBoost acquires the union of routed
+experts for that batch. Accepted proposals may therefore share a target pass
+and its uploads. Rejected proposals require extra work, and a draft also
+consumes VRAM. Whether this is faster is unmeasured here.
 
-| Message or symptom | Meaning and action |
+The launcher uses **greedy CUDA sampling** for both target and draft. Target
+sampled IDs decide acceptance. The CPU performs sequence bookkeeping and I/O;
+it does not rank logits or execute expert calculations. Missing CUDA sampling
+or a scheduled CPU calculation produces an error. Grammar, probabilistic
+rejection sampling, route bias and confidence pruning are outside this profile.
+
+For an ordinary small draft with a vocabulary compatible with the target:
+
+```powershell
+$run.Speculation='Draft'
+$run.DraftModel='D:\models\compatible-small-draft.gguf'
+$run.DraftTokens=4
+$run.MicroBatch=8
+.\windows-port\tools\run_moe.ps1 @run
+```
+
+For a target with a supported MTP head embedded in its GGUF:
+
+```powershell
+$run.Remove('DraftModel')
+$run.Speculation='Mtp'
+.\windows-port\tools\run_moe.ps1 @run
+```
+
+If that architecture uses a separate supported MTP sidecar, set `DraftModel`
+to its GGUF while keeping `Speculation='Mtp'`. Upstream controls the model/head
+compatibility. The wrapper supports `draft-simple` and `draft-mtp`; it does not
+expose DSpark, DFlash, N-gram draft generation or Xolotl-specific model formats.
+These modes have compilation evidence only in this revision.
+
+To return to a single target pass per generated token:
+
+```powershell
+$run.Remove('DraftModel')
+$run.Speculation='None'
+.\windows-port\tools\run_moe.ps1 @run
+```
+
+## Read the output and handle errors
+
+Startup prints the process ID, CUDA ordinal, PCI identity and actual pool/cache
+sizes. Exit diagnostics include demand hits/misses, uploads, evictions,
+prefetch reads/hits and preferred-page evictions. These counters describe work;
+allocated VRAM alone does not establish GPU execution or a speedup.
+
+| Message or symptom | Action |
 | --- | --- |
-| `Requested span union exceeds the resident VRAM budget`, or `Requested span exceeds the resident VRAM budget` | One operation needs more pages than the pool holds. Increase the expert pool if VRAM is available, or lower `-MicroBatch`. |
-| CUDA out of memory while loading or creating the context | The pool plus ordinary weights, KV cache and temporary buffers may exceed available memory. Reduce the pool or context, close other GPU workloads, or use a smaller model. A larger RAM cache does not fix these GPU allocations. |
-| Pinned host allocation fails | The requested RAM cache may be too large for available host memory. Reduce `-ExpertRamMiB`, or set it to `0`. |
-| `expert tensors require quantisation and rows aligned...`, `unsupported CUDA router layout`, or `unsupported consumer of paged expert weights` | The model or operation is outside this adapter's supported layout. Use normal loading or a supported model. Increasing budgets cannot add operator support. |
-| `split GGUF expert buffers are not supported` | This build expects one GGUF file. Split model files are outside the supported scope. |
-| `CUDA virtual memory management is unavailable on this device` | The selected device and driver do not expose the mapping feature this adapter needs. Use normal loading on that configuration. |
-| `Set -CudaRoot to an installed CUDA Toolkit`, or an unknown CUDA architecture | Check the Toolkit path and select an architecture supported by that installation and your card. |
-| `Pinned b12019 anchor is absent or ambiguous` or `Unprepared source already exists` | Use untouched b12019 source and a fresh build directory. Do not apply the patch twice or to another llama.cpp release. |
-| Very slow generation with frequent evictions | Repeated transfers and mapping work can dominate inference. Increase the expert pool if there is spare VRAM. A larger RAM cache may reduce file reads but cannot remove GPU uploads. Use normal loading when the workload fits. |
+| Requested span union exceeds the resident VRAM budget | Increase `ExpertVramMiB` if other allocations leave room, or reduce `MicroBatch` and draft length. |
+| CUDA allocation fails | Reduce pool, context, batch or draft size. Dense/shared weights still have to fit. |
+| Pinned staging allocation fails | Reduce `ExpertRamMiB` and leave more RAM for Windows. |
+| Unsupported quantisation, row alignment or matrix path | Use a model/quantisation supported by this pinned CUDA backend. |
+| CUDA cannot execute an operation; CPU computation disabled | That operation is outside this CUDA profile. It will not silently run on CPU. |
+| CUDA sampling unavailable | Use the launcher and its greedy settings; this backend/model combination may need further support. |
+| Draft vocabulary/head incompatible | Use the correct compatible draft or disable speculation. |
+| Generation is slow with many uploads | More expert VRAM may avoid transfers. Cache hints and drafts can also add overhead. Their performance needs measurement. |
+| Old behaviour after rebuilding | Build into a fresh directory and launch its new `build\bin`. |
 
-## How the loading works
-
-The CUDA router's actual expert IDs determine which weight regions are loaded
-before each expert matrix operation. Dense weights, KV cache and computation
-remain on the selected GPU. The GGUF weights and upstream CUDA inference
-kernels keep their existing formats and calculation paths.
-
-Each chunk keeps its CUDA virtual address when reloaded. The library uses
-overlapped Windows reads and pinned transfers, then marks resident mappings
-read-only. A CUDA event protects every consumer before its physical memory
-can be reused. Completely resident requests require no residency barrier.
-
-This path uses Windows file I/O through RAM. Direct storage-to-GPU transfers
-and automatic GPU page-fault handling are not implemented.
-
-## Current scope
-
-- One GPU, one GGUF file, one owner thread and CUDA context.
-- Quantised MoE expert matrices with rows aligned to llama.cpp's CUDA
-  MATRIX_ROW_PADDING. The tested model is Granite 3.1 1B A400M Q4_K_M.
-- Actual router selection and expert matrix multiplication execute on CUDA.
-  CPU work is file I/O, launch orchestration and bounded request metadata.
-- Graph capture and fusion are disabled for paged execution so they cannot
-  bypass residency acquisition. Supported upstream CUDA matrix paths are
-  required; unsupported operations fail.
-- Split GGUF expert buffers, paged LoRA operations, multiple concurrent model
-  contexts, CPU validation of paged tensors and server integration are not
-  qualified. The supplied command runs a completion and exits.
-- Model quality, long contexts, long sessions and models exceeding physical
-  card capacity remain unqualified by this small-model test.
+For ordinary loading, use the [portable workflow](../../../README.md#use-the-portable-allocation-shim)
+and omit this expert-paging backend. Environment settings made by the wrapper
+are restored even when the child fails.
 
 ## Evidence
 

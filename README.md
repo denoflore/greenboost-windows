@@ -2,219 +2,157 @@
 
 # GreenBoost for Windows
 
-[![Windows portable build](https://github.com/denoflore/greenboost-windows/actions/workflows/windows-build.yml/badge.svg?branch=main)](https://github.com/denoflore/greenboost-windows/actions/workflows/windows-build.yml)
+**Keep selected model experts in VRAM and load the rest from RAM or a GGUF file when CUDA needs them.**
 
-**Use NVIDIA GPU memory more flexibly on Windows.**
+GreenBoost's experimental MoE backend gives expert weights stable GPU addresses
+while reusing a bounded pool of physical VRAM. The model's own router chooses
+which experts run. GreenBoost loads their original bytes before the existing
+llama.cpp CUDA kernels use them. Model calculations stay on the GPU.
 
-GreenBoost launches a CUDA application with a small library that changes how
-it requests memory. The current source uses the card's own memory (VRAM)
-first. If an eligible large allocation runs out of VRAM, it asks NVIDIA's driver
-for managed memory, whose location the driver controls. CUDA calculations
-continue to run on the GPU.
+**The latest offloading changes are source only and have not been run or
+benchmarked.** They add CUDA hot-expert tracking, upcoming file reads and
+optional greedy speculative decoding. No throughput improvement is claimed.
+The [older beta 3 ZIP](https://github.com/denoflore/greenboost-windows/releases/download/v2.4.0-beta.3/GreenBoost-Windows-2.4.0-beta.3-x64.zip)
+does not contain this backend.
 
-For local AI, the included scripts install a known version of llama.cpp and
-run a model you supply. You can choose a GPU, set a memory allowance and reduce
-the memory used to remember previous tokens.
+## Pick the path you need
 
-**The larger goal is one logical memory space spanning VRAM, RAM and files.
-The experimental file library now has an opt-in llama.cpp adapter that loads
-selected MoE experts into a bounded VRAM pool.** It requires a separate source
-build. [Offloading setup, memory limits and launch instructions](windows-port/integrations/llama/README.md).
-
-## Choose a version
-
-| Version | How to get it | What you get |
+| Your situation | Use | What it does |
 | --- | --- | --- |
-| **2.5.0 experimental** on `main` | [Build from source](windows-port/BUILDING.md) | VRAM first allocation, cache controls, GPU inspection and an optional file library with a separate MoE inference backend. |
-| **2.4.0 beta 3**, latest published binary | [Download the Windows ZIP](https://github.com/denoflore/greenboost-windows/releases/download/v2.4.0-beta.3/GreenBoost-Windows-2.4.0-beta.3-x64.zip) | Portable launcher and llama.cpp scripts. It uses the earlier allocation policy and lacks the 2.5 features above. |
+| A supported quantised MoE model needs more expert storage than you want to keep in VRAM | **Experimental MoE backend**, below | Loads selected expert weights through a pinned RAM cache into a fixed VRAM pool. |
+| Your model fits normally, or you want to launch another CUDA application | **Portable allocation shim** | Uses ordinary CUDA allocations first, with an optional managed-memory fallback and reported capacity allowance. |
 
-There is **no published 2.5 binary yet**. Downloading beta 3 does not install the
-new code on `main`.
+You choose the path before launch. The portable shim does not automatically
+turn an existing llama.cpp, Ollama or LM Studio installation into the MoE backend.
+Dense weights, KV cache and temporary CUDA buffers still need memory outside
+the expert pool. A configured allowance is not reserved RAM or extra physical VRAM.
 
-To build 2.5, install Visual Studio C++ Build Tools, CMake and build Microsoft
-Detours 4.0.1 as described in the [build guide](windows-port/BUILDING.md).
-From the GreenBoost repository:
+## Build and run MoE offloading
 
-```powershell
-.\windows-port\build.ps1 -DetoursRoot C:\src\Detours -StaticRuntime -Package
-```
+You need Windows x64, an NVIDIA GPU and driver, Visual Studio C++ Build Tools,
+CMake, Ninja, a CUDA Toolkit, and your own supported quantised MoE GGUF.
+Use a single GGUF file. The build uses pinned official **llama.cpp b12019**.
 
-Extract `windows-port/tools/outputs/GreenBoost-Windows-2.5.0-experimental-x64.zip`,
-then follow the same steps below.
-
-## Run your first model
-
-You need Windows 10 or 11 x64, an NVIDIA CUDA GPU with a compatible driver,
-and a model in GGUF format. Running the portable package requires no
-administrator rights, GreenBoost kernel driver or CUDA Toolkit.
-
-1. Extract your GreenBoost ZIP and open PowerShell in that folder. Keep
-   `greenboost.exe` and `greenboost_cuda.dll` together.
-2. Install the llama.cpp backend for your GPU. This downloads the inference
-   program and its CUDA libraries into a local `backends` folder.
-3. List your GPUs, then run your own GGUF file using its GPU number.
-
-For GeForce RTX 3000, 4000 and 5000 cards, with a compatible driver:
+From this repository's root, build for an RTX 3090 or 3090 Ti:
 
 ```powershell
-.\install_llama.ps1 -Cuda 13.4
-.\run_llama.ps1 -ListDevices
-.\run_llama.ps1 -Model 'D:\models\model.gguf' -Gpu 0 -Prompt 'Explain why the sky is blue.'
+.\windows-port\tools\build_moe.ps1 `
+    -CudaRoot 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3' `
+    -Architectures 86
 ```
 
-Replace the model path and GPU number. Use the number printed by
-`-ListDevices`; `nvidia-smi` may number the cards differently. The helper runs
-one prompt and exits. **It does not download a model.**
+Use architecture `75` for RTX 2000, `86` for RTX 3000, `89` for RTX 4000,
+or `120` for RTX 5000, with a Toolkit that supports that architecture.
+RTX 2000 hardware execution remains unverified. Building requires the Toolkit;
+running the resulting directory uses the copied CUDA runtime libraries.
 
-The helper keeps model tensors and supported token sampling on the selected
-GPU. It uses one GPU per run and defaults to a 4,096 token context and a
-4,096 MiB additional capacity allowance. An allowance is a value reported to
-the application; it does not reserve RAM or guarantee that a larger model fits.
-
-For GeForce RTX 2000, or the older CUDA runtime option on RTX 3000/4000:
-
-```powershell
-.\install_llama.ps1 -Cuda 12.4
-.\run_llama.ps1 -LlamaDirectory .\backends\llama-b12019-cuda12.4 -ListDevices
-.\run_llama.ps1 -LlamaDirectory .\backends\llama-b12019-cuda12.4 -Model 'D:\models\model.gguf' -Gpu 0
-```
-
-These commands work with both versions above. RTX 2000 code is included in the
-backend, but execution on an RTX 2000 card remains untested. The CUDA 12.4 option
-does not establish support for every older NVIDIA driver. Use CUDA 13.4 for RTX
-5000. See [GPU architecture and driver details](windows-port/RTX_KERNELS.md).
-
-## Use the new memory controls in 2.5
-
-By default, **adaptive allocation** keeps an allocation in ordinary VRAM when
-it fits and tries managed memory only after an out of memory result. The older
-`managed` policy tries managed memory first for eligible allocations.
-
-The **KV cache** holds information about previous tokens. Reducing its precision
-can free memory for longer conversations:
-
-```powershell
-.\run_llama.ps1 -Model 'D:\models\model.gguf' -Gpu 0 -CacheType q8_0 -Context 32768
-```
-
-`f16` is the default. `q8_0` and `q4_0` use less cache memory and can change
-model output. The model must support the requested context, and the complete
-workload must still fit the memory available to CUDA.
-
-Use `-ExtraMiB 0` to disable the extra capacity allowance, or
-`-AllocationPolicy managed` to select the older allocation behaviour.
-`greenboost-info.exe` shows your GPUs and their memory capabilities.
-The [portable guide](windows-port/README.md) lists all allocation settings and
-verification commands.
-
-## Offload model experts when needed
-
-Use normal loading when your model and context fit on the card. The separate
-experimental MoE backend can keep expert weights in a GGUF file and bring
-the sections it needs through RAM into a limited GPU memory pool. Other
-weights, context memory and calculations remain on the GPU.
-
-**You select this mode before launching. The ordinary helper does not switch
-to it automatically when VRAM fills up.** It applies to supported quantised
-MoE models and requires the separate source build. Dense models and existing
-Ollama or LM Studio installations do not gain expert paging from the shim.
-
-After building that backend, run from the repository root:
+For a machine with **24 GiB VRAM and 128 GiB RAM**, this is an illustrative
+starting configuration. It gives experts 12 GiB of VRAM and a 64 GiB pinned RAM
+cache. The remaining memory must cover everything else the model and Windows need.
 
 ```powershell
 .\windows-port\tools\run_moe.ps1 `
     -LlamaDirectory '.\windows-port\tools\backends\greenboost-moe-b12019\build\bin' `
-    -Model 'D:\models\your-moe-model.gguf' -Gpu 0 `
-    -ExpertVramMiB 1024 -ExpertRamMiB 4096 `
-    -Context 2048 -MicroBatch 8 -Tokens 128
+    -Model 'D:\models\your-moe.gguf' -Gpu 0 `
+    -ExpertVramMiB 12288 -ExpertRamMiB 65536 `
+    -HotExperts 8 -PrefetchMiB 16 `
+    -Context 4096 -MicroBatch 8 -Tokens 128 `
+    -Prompt 'Explain how a heat pump works.'
 ```
 
-These example settings give experts a 1 GiB VRAM pool and 4 GiB RAM cache.
-They do not cap total process memory or guarantee that a particular model
-fits. Moving weights repeatedly can slow generation considerably.
+This does not promise that a particular model fits or runs quickly. Use the
+CUDA GPU number from `llama-completion.exe --list-devices`; NVIDIA tools can
+number the same cards differently. The launcher exposes that card as CUDA0,
+runs one completion and restores its environment settings afterward.
 
-The [full offloading guide](windows-port/integrations/llama/README.md) covers
-prerequisites, building, choosing the GPU, sizing both budgets, recognising
-active paging, resolving memory errors and returning to normal loading.
+**Sizing rule:** leave room for dense weights, KV cache, temporary buffers,
+Windows and other applications. Increase the expert VRAM pool when those have
+room; a tiny pool can force repeated transfers. The
+[full offloading guide](windows-port/integrations/llama/README.md) explains
+budgets, every switch, draft models, MTP, errors and disabling individual features.
 
-## What "one memory" means here
+## What the new loading controls do
 
-A program can keep one address for a piece of data while software controls
-where that data is held. **VRAM, system RAM and disk still have different
-capacities and access speeds.**
+- **Hot experts:** CUDA tracks recent use and selects experts whose pages should
+  be retained when possible. Required pages always take precedence.
+- **Prefetch:** Windows starts bounded file reads for later projections and
+  likely experts in the following layer while CUDA executes current work.
+  These reads fill RAM; GPU residency still follows the actual router.
+- **Speculative decoding:** a compatible draft model or MTP head proposes several
+  tokens. The target model verifies them together using greedy CUDA sampling.
+  Accepted proposals can share one target pass and its expert loads.
 
-GreenBoost has two mechanisms:
+Speculation is optional. Add a compatible ordinary draft GGUF to the command:
 
-| Mechanism | How it uses memory | Status |
-| --- | --- | --- |
-| **Allocation library** used by the launcher | Intercepts selected CUDA allocation and capacity calls. NVIDIA controls the placement of managed memory. | Available now. Success and speed depend on the application, GPU, driver and Windows memory limits. |
-| **File library** called `FileTensor` | Gives a file one CUDA address range. It reads requested sections through RAM into a limited VRAM pool and reuses that VRAM for later sections. Each section keeps its address when reloaded. | Experimental developer API in 2.5. The application must request a section before the GPU uses it. |
+```powershell
+    -DraftModel 'D:\models\compatible-small-draft.gguf' -DraftTokens 4
+```
 
-The optional llama.cpp adapter requests the actual routed expert weights
-before their CUDA kernels run. Its VRAM pool and pinned RAM cache have explicit
-budgets. The initial small-model check produced the resident run's text while
-using less VRAM, with slower inference. Launching an ordinary backend, Ollama
-or LM Studio through the allocation shim does not enable this adapter.
+Use `-Speculation Mtp` only with a model and optional sidecar supported by the
+pinned backend. These modes have not been exercised in this revision. Unsupported
+CUDA computation or sampling fails explicitly. Routing biases, expert pruning,
+CPU expert execution, Xolotl-specific weight formats and a Linux GPU unlock are
+not part of this implementation.
 
-The current file path uses the Windows file cache and RAM staging buffers.
-It does not implement direct SSD to GPU transfers. Optional NVIDIA hardware
-memory compression is lossless; it does not enlarge the allocated VRAM pool
-or compress the model file. See the [API and worked example](windows-port/EXPERIMENTAL.md).
+## Use the portable allocation shim
 
-## What has been tested
-
-Recorded on **October 31, 2026**, on Windows 11 with NVIDIA driver 610.88:
-
-| Check | Recorded result | What that establishes |
-| --- | --- | --- |
-| CUDA allocation compatibility | 45 cases across CUDA 11.8 through 13.4, primarily on RTX 3060, plus packaged CUDA 13.4 on RTX 5090. | The tested allocation, GPU write, readback and free paths worked with those runtimes. |
-| Allocation policies and file library | Passed on RTX 3060, 3090, 4090, 5060 Ti and 5090. | Those bounded tests worked on five cards. |
-| File larger than its VRAM pool | A 256 MiB file plus a partial final chunk used a 32 MiB VRAM pool, with zero GPU verification mismatches. | Explicit loading, eviction and reloading worked in that storage fixture. |
-| Smaller KV cache | For one Qwen3.5 4B model at a 32,768 token context: 1,024 MiB for f16, 544 MiB for q8_0, 288 MiB for q4_0. | Memory savings and a short completion were observed. Long context accuracy and broader model quality remain unmeasured. |
-
-The allocation change also recovered a slow configuration: with five GPUs
-visible, a Qwen3.5 4B Q6_K comparison on RTX 3060 went from about 1.4 to 69
-generated tokens/s. Each run used 128 prompt tokens, 8 generated tokens and
-two repetitions. The model already fit in VRAM. With only one GPU visible,
-both policies performed similarly. This result applies to that configuration;
-inference beyond VRAM capacity was not measured by this comparison.
-
-Separate [November 1 model receipts](windows-port/integrations/llama/README.md#evidence)
-cover the new MoE backend. Two prompts matched resident output using a small
-expert pool on an RTX 3060. Paging was slower for that model, which already
-fits on the card; throughput for models larger than VRAM remains unqualified.
-
-The [full report](windows-port/EXPERIMENTAL.md) records exact workloads,
-processes, device placement, utilisation and limitations. GitHub Actions checks
-the Windows build and package without a GPU. RTX 2000 hardware, older drivers,
-long production runs, Ollama and LM Studio integration remain unverified.
-AMD and Intel GPUs are outside this CUDA port.
-
-## Use another CUDA application
+The separate portable launcher remains available for ordinary CUDA applications.
+Build current source using the [portable build instructions](windows-port/BUILDING.md),
+or use the older beta 3 ZIP with its earlier allocation policy. Keep
+`greenboost.exe` and `greenboost_cuda.dll` together.
 
 ```powershell
 .\greenboost.exe 'C:\application\app.exe' arguments
 ```
 
-GreenBoost starts a fresh x64 process, loads its allocation library, follows
-supported x64 child launches and returns the application's exit code.
-An already running server is unaffected. Each application keeps its own CUDA
-runtime and inference kernels.
+For the included ordinary llama.cpp workflow, from the extracted portable package:
 
-The supplied AI backend is pinned to **official llama.cpp b12019**. Its recent
-CUDA kernels come from llama.cpp; GreenBoost supplies memory handling and launch
-controls. [Backend changes and attribution](windows-port/RTX_KERNELS.md).
+```powershell
+.\install_llama.ps1 -Cuda 13.4
+.\run_llama.ps1 -ListDevices
+.\run_llama.ps1 -Model 'D:\models\model.gguf' -Gpu 0
+```
+
+Use the documented CUDA 12.4 backend option for RTX 2000 or suitable older
+runtime combinations. The current source tries ordinary device allocations
+first and managed memory after an eligible out-of-memory result. Windows and
+the NVIDIA driver determine whether and where that allocation succeeds.
+`-ExtraMiB 0` disables the reported extra-capacity allowance.
+See [portable settings](windows-port/README.md) and [CUDA compatibility](windows-port/RTX_KERNELS.md).
+
+## What the evidence establishes
+
+The [November 1 receipts](windows-port/STREAMING_RESULTS_20261101.json) cover the
+**earlier demand-paging implementation**. Granite 3.1 1B A400M Q4_K_M produced
+matching resident and paged text for two short prompts on an RTX 3060. That
+exercise deliberately used a **32 MiB expert pool**. Its final paged run was
+about 5.92 tokens/s; the corresponding resident run was about 125.11 tokens/s.
+The model already fit in VRAM. This was a bounded-residency check, not a tuned
+large-model throughput result.
+
+Those measurements do not validate the new cache, prefetch or speculation code.
+The new revision has no inference or performance receipt. The
+[earlier allocation report](windows-port/EXPERIMENTAL.md) separately records
+CUDA allocation and storage checks across five RTX cards. Larger-than-VRAM
+model throughput, long sessions and the configurations in the shared Xolotl
+post remain unverified here.
+
+## What "one memory" means
+
+Expert data retains its logical address as physical VRAM is reused. RAM and
+files provide backing storage. Their transfer speeds still matter. The
+inference backend explicitly arranges residency before CUDA reads a weight;
+there is no transparent GPU fault handler or direct SSD-to-GPU transfer.
 
 ## Documentation and credits
 
-- [Portable usage and settings](windows-port/README.md)
-- [Configure MoE offloading and memory budgets](windows-port/integrations/llama/README.md)
-- [Build instructions](windows-port/BUILDING.md)
+- [Complete MoE configuration and offloading guide](windows-port/integrations/llama/README.md)
+- [Portable launcher](windows-port/README.md) and [building it](windows-port/BUILDING.md)
+- [Implementation notes and evidence boundaries](docs/greenboost-revisions/STREAMING.md)
 - [Troubleshooting](windows-port/TROUBLESHOOTING.md)
-- [Experimental design, public research and measurements](windows-port/EXPERIMENTAL.md)
-- [Earlier release validation](windows-port/VALIDATION.md) and [compatibility](windows-port/COMPATIBILITY.md)
 
 Original GreenBoost by [Ferran Duarri](https://gitlab.com/IsolatedOctopi/greenboost).
 Windows port and maintenance by [Chris Zuger / denoflore](https://github.com/denoflore).
-Linux sources are retained from upstream. [GPL v2](LICENSE);
-Microsoft Detours is MIT licensed.
+[GPL v2](LICENSE). The inference kernels and speculative decoder come from
+[llama.cpp](https://github.com/ggml-org/llama.cpp/tree/b12019) under its MIT licence.
+Microsoft Detours is MIT licensed. Linux sources remain as upstream reference.

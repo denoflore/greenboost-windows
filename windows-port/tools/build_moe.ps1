@@ -47,11 +47,11 @@ $configure=@(
     '"-DCMAKE_CUDA_ARCHITECTURES='+$Architectures+'"',
     '-DGGML_CUDA=ON','-DGGML_CUDA_GRAPHS=OFF','-DGGML_NATIVE=OFF',
     '-DLLAMA_CURL=OFF','-DLLAMA_BUILD_TESTS=OFF','-DLLAMA_BUILD_SERVER=OFF',
-    '-DLLAMA_BUILD_TOOLS=ON','-DBUILD_SHARED_LIBS=ON','-DGGML_CUDA_FA_QUANTS=f16-f16'
+    '-DLLAMA_BUILD_TOOLS=ON','-DLLAMA_BUILD_EXAMPLES=ON','-DBUILD_SHARED_LIBS=ON','-DGGML_CUDA_FA_QUANTS=f16-f16'
 ) -join ' '
 $commands=@('@echo off',('call "'+$vcvars+'" >nul'), 'if errorlevel 1 exit /b %errorlevel%',
     $configure,'if errorlevel 1 exit /b %errorlevel%',
-    ('"'+$cmake+'" --build "'+$build+'" --target llama-completion llama-bench --parallel '+$Jobs))
+    ('"'+$cmake+'" --build "'+$build+'" --target llama-completion llama-bench llama-speculative-simple --parallel '+$Jobs))
 $commandFile=Join-Path $Directory 'build.cmd'
 $commands|Set-Content -LiteralPath $commandFile
 & $env:ComSpec /d /c $commandFile

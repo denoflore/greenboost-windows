@@ -42,6 +42,12 @@ static bool gb_bind_tensor(ggml_tensor *tensor,int fd,uint64_t offset) {
     if(offset>=file->file.size() || ggml_nbytes(tensor)>file->file.size()-offset)
         GGML_ABORT("GreenBoost: expert weight extends beyond GGUF file");
     tensor->data=(void*)(file->file.base()+offset);
+    auto &binding=file->bindings[offset];
+    binding.offset=offset;binding.stride=tensor->nb[2];binding.experts=(int)tensor->ne[2];
+    if(std::sscanf(tensor->name,"blk.%d.",&binding.layer)!=1) binding.layer=-1;
+    if(std::strstr(tensor->name,"ffn_gate_exps")) binding.projection=0;
+    else if(std::strstr(tensor->name,"ffn_up_exps") || std::strstr(tensor->name,"ffn_gate_up_exps")) binding.projection=1;
+    else if(std::strstr(tensor->name,"ffn_down_exps")) binding.projection=2;
     GGML_LOG_DEBUG("GreenBoost bound %s file_offset=%llu bytes=%zu\n",tensor->name,(unsigned long long)offset,ggml_nbytes(tensor));
     return true;
 }
@@ -50,11 +56,37 @@ __global__ static void gb_route_requests(const char *ids,size_t row_stride,int a
     if(i>=active*tokens) return;
     const int expert=((const int*)(ids+(i/active)*row_stride))[i%active];
     if(expert<0 || expert>=experts) atomicExch(requests+experts,1);
-    else atomicExch(requests+expert,1);
+    else atomicAdd(requests+expert,1);
+}
+// History and ranking stay on CUDA. The CPU receives only file-request flags.
+__global__ static void gb_hot_experts(unsigned *requests,float *history,int experts,int count,int tokens) {
+    __shared__ float scores[256];
+    __shared__ int indices[256];
+    unsigned *hot=requests+4097;
+    for(int i=threadIdx.x;i<experts;i+=blockDim.x)
+        history[i]=history[i]*0.98f+(float)requests[i]/(float)tokens;
+    __syncthreads();
+    for(int k=0;k<count && k<experts;k++) {
+        float best=0.0f;int id=4096;
+        for(int i=threadIdx.x;i<experts;i+=blockDim.x) if(!hot[i] &&
+            (history[i]>best || (history[i]==best && i<id))) {best=history[i];id=i;}
+        scores[threadIdx.x]=best;indices[threadIdx.x]=id;
+        __syncthreads();
+        for(int step=128;step;step/=2) {
+            if(threadIdx.x<step && (scores[threadIdx.x+step]>scores[threadIdx.x] ||
+                (scores[threadIdx.x+step]==scores[threadIdx.x] && indices[threadIdx.x+step]<indices[threadIdx.x]))) {
+                scores[threadIdx.x]=scores[threadIdx.x+step];indices[threadIdx.x]=indices[threadIdx.x+step];
+            }
+            __syncthreads();
+        }
+        if(threadIdx.x==0 && scores[0]>0.0f && indices[0]<experts) hot[indices[0]]=1;
+        __syncthreads();
+    }
 }
 struct gb_expert_use {
     gb_paged_file *file=nullptr;
     cudaStream_t stream;
+    std::vector<greenboost::FileTensor::Span> ahead;
     gb_expert_use(const ggml_tensor *weights,const ggml_tensor *ids,cudaStream_t consumer):stream(consumer) {
         if(!weights->buffer || !ggml_backend_buffer_is_cuda(weights->buffer)) return;
         auto *ctx=(ggml_backend_cuda_buffer_context*)weights->buffer->context;
@@ -64,25 +96,57 @@ struct gb_expert_use {
         const int experts=(int)weights->ne[2];
         if(experts<1 || experts>4096 || ids->type!=GGML_TYPE_I32 || ids->nb[0]!=sizeof(int) || ids->ne[2]!=1 || ids->ne[3]!=1)
             GGML_ABORT("GreenBoost: unsupported CUDA router layout");
-        const size_t bytes=(experts+1)*sizeof(unsigned);
+        const uint64_t offset=(CUdeviceptr)weights->data-file->file.base();
+        auto found=file->bindings.find(offset);
+        if(found==file->bindings.end()) GGML_ABORT("GreenBoost: missing expert layout");
+        auto &binding=found->second;
+        if(ids->ne[0]<1 || ids->ne[1]<1 || ids->ne[0]*ids->ne[1]>INT_MAX)
+            GGML_ABORT("GreenBoost: router batch is empty or too large");
+        const size_t bytes=8194*sizeof(unsigned);
         CUDA_CHECK(cudaMemsetAsync(file->requests,0,bytes,stream));
         const int count=(int)(ids->ne[0]*ids->ne[1]);
         gb_route_requests<<<(count+255)/256,256,0,stream>>>((const char*)ids->data,ids->nb[1],(int)ids->ne[0],(int)ids->ne[1],experts,file->requests);
         CUDA_CHECK(cudaGetLastError());
+        if(file->hot_count) {
+            if(!binding.history) {
+                CUDA_CHECK(cudaMalloc((void**)&binding.history,experts*sizeof(float)));
+                CUDA_CHECK(cudaMemsetAsync(binding.history,0,experts*sizeof(float),stream));
+            }
+            gb_hot_experts<<<1,256,0,stream>>>(file->requests,binding.history,experts,file->hot_count,(int)ids->ne[1]);
+            CUDA_CHECK(cudaGetLastError());
+        }
         CUDA_CHECK(cudaMemcpyAsync(file->host,file->requests,bytes,cudaMemcpyDeviceToHost,stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if(file->host[experts]) GGML_ABORT("GreenBoost: router produced an invalid expert ID");
         std::vector<greenboost::FileTensor::Span> spans;
-        const uint64_t offset=(CUdeviceptr)weights->data-file->file.base();
+        binding.hot.clear();
         for(int i=0;i<experts;i++) if(file->host[i])
             spans.push_back({offset+i*weights->nb[2],weights->nb[2]});
-        try {file->file.acquire_many(spans);}
+        for(int i=0;i<experts;i++) if(file->host[4097+i])
+            binding.hot.push_back({offset+i*weights->nb[2],weights->nb[2]});
+        // Known routed IDs stage later projections of this layer. Prior CUDA
+        // history stages likely experts of the following layer. These are I/O
+        // hints only: the next actual router still determines acquire_many().
+        if(file->prefetch_bytes && binding.layer>=0 && binding.projection>=0) {
+            for(const auto &entry:file->bindings) {
+                const auto &next=entry.second;
+                if(next.layer==binding.layer && next.projection>binding.projection && next.experts==experts) {
+                    for(int i=0;i<experts;i++) if(file->host[i]) ahead.push_back({next.offset+i*next.stride,next.stride});
+                }
+            }
+            for(const auto &entry:file->bindings) if(entry.second.layer==binding.layer+1)
+                ahead.insert(ahead.end(),entry.second.hot.begin(),entry.second.hot.end());
+        }
+        try {file->file.prefer(offset,binding.hot);file->file.acquire_many(spans);}
         catch(const std::exception &e) {GGML_ABORT("GreenBoost expert residency: %s",e.what());}
         file->operations++;
     }
     ~gb_expert_use() {
         if(file) {
-            try {file->file.record_use((CUstream)stream);}
+            try {
+                file->file.record_use((CUstream)stream);
+                file->file.prefetch(ahead,file->prefetch_bytes);
+            }
             catch(const std::exception &e) {GGML_ABORT("GreenBoost consumer fence: %s",e.what());}
         }
     }

@@ -62,3 +62,65 @@ closure claim.
 Evidence: [new receipts](../../windows-port/STREAMING_RESULTS_20261101.json).
 Usage: [opt-in backend](../../windows-port/integrations/llama/README.md).
 The capacity-policy and Linux-upstream decisions remain parked.
+
+## November 2 source revision and build receipt
+
+Chris requested applicable offloading improvements and a clearer README, with
+no tests or benchmarks. This revision adds:
+
+- CUDA frequency history and top-expert selection per expert matrix. The file
+  layer consumes those selections as soft eviction preferences. Required pages
+  always win, including when the pool contains only preferred pages.
+- Bounded asynchronous Windows reads into idle pinned cache lanes after a CUDA
+  consumer is submitted. Later projections use actual routed IDs; next-layer
+  reads use the preceding CUDA history. Predictions never replace actual routing.
+- Greedy CUDA speculation using pinned llama.cpp's draft-simple and draft-mtp
+  engines, exposed through run_moe.ps1. The target verifies the proposed batch.
+  CUDA sampler failure and CPU graph computation fail explicitly in this profile.
+- Configuration for HotExperts, PrefetchMiB, DraftModel, Speculation and
+  DraftTokens, with complete memory-sizing and offloading instructions.
+
+The ordinary allocation shim, capacity policy, original receipts and
+COMPATIBILITY.md are unchanged. There is no new inference or speedup claim.
+
+Build date: 2026-11-02 UTC. Parent source: 54bee3b9f7eb6ec8e9bb9e0e7c4744b4952e0452.
+Host compiler: MSVC 19.44.35228. Toolkit: CUDA 13.3.33. Target: SM86.
+Dependencies: official unmodified llama.cpp b12019 copied into a new directory,
+then modified through the checked-in apply.ps1 and apply-gpu.ps1.
+
+Command, from the GreenBoost worktree:
+
+```powershell
+.\windows-port\tools\build_moe.ps1 `
+    -Directory .\.validation\offload-20261102 `
+    -CudaRoot 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3' `
+    -Architectures 86 -Jobs 16 `
+    -SourceDirectory '..\greenboost-windows\.validation\llama-source\llama.cpp-b12019'
+```
+
+Result: exit 0. The clean build completed all 292 steps and linked
+llama-completion.exe, llama-bench.exe, llama-speculative-simple.exe and their
+libraries. Source review then allowed the upstream NONE sentinel in the
+speculative type list and preserved errors from target/draft initialisation
+and batch processing. Reapplying the GPU patch to clean upstream files and
+rebuilding the affected targets also exited 0.
+Final output:
+
+```text
+[5/11] Building CXX object common\CMakeFiles\llama-common.dir\speculative.cpp.obj
+[6/11] Linking CXX shared library bin\llama-common.dll
+[7/7] Linking CXX executable bin\llama-speculative-simple.exe
+Backend: ...\.validation\offload-20261102\build\bin
+```
+
+Local full logs are .validation/offload-build-20261102.log and
+.validation/offload-build-final-20261102.log. No built inference, benchmark or
+test executable was launched. This proves SM86 compilation only. New cache
+correctness, prefetch overlap, speculative acceptance, CUDA placement during
+inference, memory savings and throughput remain unmeasured. Other SM targets
+were not compiled in this revision. No independent review was performed.
+
+Logicka preregistration: case f5c4add3-c7b5-4aea-b721-4118ad62e03a,
+hypothesis f934b976-554b-45ce-a5b2-f3a682095fe4, prepared record
+f733a3d8-9f62-4063-a119-c086f2e96e8f. Execution is deferred at Chris's request.
+There is no supported causal or performance conclusion from this revision.

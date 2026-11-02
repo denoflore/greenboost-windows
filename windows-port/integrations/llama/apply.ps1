@@ -117,4 +117,5 @@ target_compile_definitions(ggml-cuda PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(ggml-cuda PRIVATE greenboost_stream_storage)
 '@
 [IO.File]::AppendAllText($cmake,$extra.Replace('@ROOT@',$forward).Replace('@INCLUDES@',('$'+'{CUDAToolkit_INCLUDE_DIRS}')))
-Write-Host 'Applied GreenBoost expert residency to pinned llama.cpp b12019 source.'
+. (Join-Path $PSScriptRoot 'apply-gpu.ps1')
+Write-Host 'Applied GreenBoost expert residency and CUDA greedy speculation to pinned llama.cpp b12019 source.'
